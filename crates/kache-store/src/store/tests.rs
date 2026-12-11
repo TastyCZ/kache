@@ -16950,6 +16950,31 @@ fn ineligible_ingest_records_ineligible_reason() {
     );
 }
 
+/// A removal counts toward the write slice for as long as it held the lock,
+/// not for what it waited for it or did once it had let go: a sweep on a busy
+/// index used to pause after nearly every removal, and ran out of its walk
+/// budget before its target.
+#[test]
+fn eviction_write_pacer_counts_the_time_a_removal_held_the_lock() {
+    let (slice, pause) = (EVICTION_WRITE_SLICE, EVICTION_WRITE_PAUSE);
+    let took = Duration::from_secs(1);
+    let reclaimed = |lock_held_total| {
+        GuardedRemoval::Reclaimed(RemovalReclaim {
+            lock_held_total,
+            ..RemovalReclaim::default()
+        })
+    };
+    let mut pacer = EvictionWritePacer::new(slice, pause);
+    assert_eq!(pacer.after_removal(&reclaimed(slice / 2), took), None);
+    assert_eq!(pacer.after_removal(&reclaimed(slice / 2), took), Some(pause));
+    // One that kept its entry held it too, and does not say how long.
+    assert_eq!(pacer.after_removal(&GuardedRemoval::Skipped, took), Some(pause));
+    assert_eq!(
+        pacer.after_removal(&GuardedRemoval::Unreclaimable, took),
+        Some(pause)
+    );
+}
+
 #[test]
 fn eviction_write_pacer_pauses_once_per_full_slice() {
     let slice = Duration::from_millis(50);

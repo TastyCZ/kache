@@ -2394,6 +2394,24 @@ impl EvictionWritePacer {
         Some(self.pause)
     }
 
+    /// [`Self::after_write`] for a removal that took `took` in all.
+    ///
+    /// Every removal that returns Ok held the index write lock, also when it
+    /// kept the entry (pinned, or still linked into a target directory), so
+    /// each one counts toward the write slice. Only the time it held it: a
+    /// removal also waits for the lock, and removes its files once it has
+    /// let go of it, three quarters of its time on a busy disk. Counted in
+    /// full, a sweep paused 150 ms after every other removal, ran out of its
+    /// walk budget at half its target, and started again a minute later, all
+    /// day (2026-12-11). A removal that kept its entry does not say how long
+    /// it held the lock, and counts in full.
+    fn after_removal(&mut self, removal: &GuardedRemoval, took: Duration) -> Option<Duration> {
+        self.after_write(match removal {
+            GuardedRemoval::Reclaimed(reclaim) => reclaim.lock_held_total,
+            GuardedRemoval::Skipped | GuardedRemoval::Unreclaimable => took,
+        })
+    }
+
     /// Another writer holds the lock: stand off for a full pause.
     fn after_contention(&mut self) -> Duration {
         self.held = Duration::ZERO;
@@ -9663,11 +9681,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             let removal = self.remove_entry_guarded(key, Some(EVICTION_IDLE_GRACE));
             let took = write_started.elapsed();
             eviction_writes += took;
-            // Every removal that returns Ok held the index write lock, also
-            // when it kept the entry (pinned, or still linked into a target
-            // directory), so each one counts toward the write slice.
-            if removal.is_ok()
-                && let Some(pause) = pacer.after_write(took)
+            if let Ok(outcome) = &removal
+                && let Some(pause) = pacer.after_removal(outcome, took)
             {
                 std::thread::sleep(pause);
             }
