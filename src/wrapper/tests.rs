@@ -9607,7 +9607,7 @@ fn nvcc_depinfo_demand_evicts_and_recompiles() {
 }
 
 /// A configured remote without a reachable daemon falls through to
-/// the local path: check (absent) → compile → queued upload intent.
+/// the local path: check (absent) → compile → upload handed to the daemon.
 #[cfg(unix)]
 #[test]
 fn nvcc_remote_absent_daemon_falls_through_to_compile() {
@@ -9646,7 +9646,6 @@ fn nvcc_remote_absent_daemon_falls_through_to_compile() {
     let argv = nvcc_compile_argv(&nvcc, &work, &[]);
     assert_eq!(run_nvcc(&config, &argv).unwrap(), 0);
     assert_eq!(std::fs::read_to_string(&count).unwrap(), "run\n");
-    assert_eq!(spool_intent_count(&config), 1);
     assert!(
         daemon.request_count() >= 1,
         "the upload send must reach the daemon"

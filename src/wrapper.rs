@@ -1570,8 +1570,9 @@ fn lookup_local_entry<'a>(
 /// process, so its length is how long a store may take, not how long a
 /// lookup waits: at 5 s a slow commit made the peer compile the unit a
 /// second time. Past this, the unit compiles as it would have without the
-/// wait.
-const STORE_IN_FLIGHT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// wait. The store bounds it again by the mark's age, so a second wait for
+/// the same store does not start over.
+const STORE_IN_FLIGHT_WAIT: std::time::Duration = crate::store::STORING_PATIENCE;
 
 /// Wait, bounded, for the entry another process is storing under
 /// `cache_key` right now. `true` once it is committed. Without this, a unit
@@ -1597,7 +1598,7 @@ fn wait_for_store_in_flight(store: &Store, cache_key: &str, crate_name: &str) ->
 /// Longest a unit that cannot stop on a hit waits for another checkout's
 /// entry of it, which the daemon is storing, to land. Past it the unit
 /// compiles, as it did before.
-const UNIT_IN_FLIGHT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const UNIT_IN_FLIGHT_WAIT: std::time::Duration = crate::store::STORING_PATIENCE;
 
 /// Whether an entry of `crate_name`'s unit `unit` was in flight and landed
 /// (or was given up on by its owner) within [`UNIT_IN_FLIGHT_WAIT`].

@@ -11634,6 +11634,34 @@ fn wait_for_committed_observes_advisory_lock_release() {
     );
 }
 
+/// A peer compiles for as long as it compiles, but a peer that has been
+/// storing for [`STORING_PATIENCE`] is stuck: nobody waits for it any more.
+#[test]
+fn nobody_waits_for_a_store_that_is_stuck() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let owner = Store::open(&config).unwrap();
+    let waiter = Store::open(&config).unwrap();
+    let mut lock = owner.try_lock("stuck").unwrap().expect("owner lock");
+    lock.mark_storing();
+    assert!(
+        waiter.store_in_flight("stuck"),
+        "a fresh store is waited for"
+    );
+
+    let mark = storing_mark_path(&owner.entry_dir("stuck").with_extension("lock"));
+    let began = std::time::SystemTime::now() - STORING_PATIENCE;
+    filetime::set_file_mtime(&mark, filetime::FileTime::from_system_time(began)).unwrap();
+    assert!(!waiter.store_in_flight("stuck"));
+    let started = std::time::Instant::now();
+    assert!(
+        !waiter
+            .wait_for_committed_with_timeout("stuck", Duration::from_secs(60))
+            .unwrap()
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
 #[test]
 fn wait_for_committed_respects_timeout_while_owned() {
     let dir = tempfile::tempdir().unwrap();

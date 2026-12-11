@@ -880,6 +880,13 @@ where
 /// Persist an upload intent before acknowledging/sending it. The file name is
 /// the already-validated content key, and the entry directory is re-derived
 /// from daemon/client config rather than trusting serialized path text.
+///
+/// Takes no `gc.lock`: a sweep holds that for minutes, and what waits here
+/// may hold up compiles. The intent goes first and the entry is looked at
+/// once more behind it, as a sweep looks for the intent right before it
+/// removes an entry. The one order left over is an entry removed just after
+/// that second look, and it costs an upload that finds nothing to send and
+/// gives up ([`Daemon::do_upload`]).
 fn persist_upload_job(config: &Config, job: &UploadJob) -> Result<UploadJob> {
     let normalized = normalize_upload_job(config, job)?;
     let dir = config.upload_spool_dir();
@@ -897,18 +904,6 @@ fn persist_upload_job(config: &Config, job: &UploadJob) -> Result<UploadJob> {
     }
 
     let store = Store::open(config).context("opening store for upload intent publication")?;
-    let _gc_lock = store
-        .acquire_gc_lock()
-        .context("locking GC for upload intent publication")?;
-    // Another publisher may have won while this process waited for GC.
-    if let Some(mut existing) = existing_upload_job(config, &normalized.key)? {
-        existing.client_epoch = normalized.client_epoch;
-        existing.client_version = normalized.client_version.clone();
-        return Ok(existing);
-    }
-    // This check and the first durable publication are one critical section
-    // with every production GC sweep. A GC that won first may have removed the
-    // entry; never leave behind an unreplayable intent in that case.
     if !store.contains(&normalized.key) {
         anyhow::bail!("local cache entry missing before upload intent publication");
     }
@@ -926,6 +921,10 @@ fn persist_upload_job(config: &Config, job: &UploadJob) -> Result<UploadJob> {
     }
     let path = upload_spool_path(config, &normalized.key);
     if publish_upload_job_create_only(&path, &bytes)? {
+        if !store.contains(&normalized.key) {
+            let _ = unlink_upload_job(config, &normalized.key);
+            anyhow::bail!("local cache entry removed during upload intent publication");
+        }
         Ok(normalized)
     } else {
         let mut existing = existing_upload_job(config, &normalized.key)?
@@ -933,71 +932,6 @@ fn persist_upload_job(config: &Config, job: &UploadJob) -> Result<UploadJob> {
         existing.client_epoch = normalized.client_epoch;
         existing.client_version = normalized.client_version.clone();
         Ok(existing)
-    }
-}
-
-/// Outcome of attempting to persist an upload intent without blocking on GC.
-enum PersistUploadOutcome {
-    Persisted(UploadJob),
-    GcBusy(UploadJob),
-}
-
-/// Like [`persist_upload_job`], but returns [`PersistUploadOutcome::GcBusy`]
-/// immediately if a GC sweep currently holds `gc.lock`. Used by wrapper
-/// processes in [`send_upload_job`] so compiling crates never stall for tens
-/// of seconds behind a background GC sweep: the running daemon still calls
-/// [`persist_upload_job_async`] on its own blocking pool upon receiving the
-/// request.
-fn try_persist_upload_job(config: &Config, job: &UploadJob) -> Result<PersistUploadOutcome> {
-    let normalized = normalize_upload_job(config, job)?;
-    let dir = config.upload_spool_dir();
-    ensure_upload_spool_dir_with(
-        &dir,
-        |path| std::fs::create_dir_all(path),
-        crate::atomic::fsync_dir,
-    )?;
-    if let Some(mut existing) = existing_upload_job(config, &normalized.key)? {
-        existing.client_epoch = normalized.client_epoch;
-        existing.client_version = normalized.client_version.clone();
-        return Ok(PersistUploadOutcome::Persisted(existing));
-    }
-
-    let store = Store::open(config).context("opening store for upload intent publication")?;
-    let Some(_gc_lock) = store
-        .try_gc_lock()
-        .context("trying GC lock for upload intent publication")?
-    else {
-        return Ok(PersistUploadOutcome::GcBusy(normalized));
-    };
-    if let Some(mut existing) = existing_upload_job(config, &normalized.key)? {
-        existing.client_epoch = normalized.client_epoch;
-        existing.client_version = normalized.client_version.clone();
-        return Ok(PersistUploadOutcome::Persisted(existing));
-    }
-    if !store.contains(&normalized.key) {
-        anyhow::bail!("local cache entry missing before upload intent publication");
-    }
-
-    let entries = std::fs::read_dir(&dir)
-        .with_context(|| format!("reading upload spool {}", dir.display()))?;
-    let existing_count = count_upload_spool_entries(entries)
-        .with_context(|| format!("reading upload spool {}", dir.display()))?;
-    if !upload_spool_has_capacity(existing_count) {
-        anyhow::bail!("upload spool is full ({UPLOAD_SPOOL_MAX_JOBS} jobs)");
-    }
-    let bytes = serde_json::to_vec(&normalized).context("serializing upload intent")?;
-    if !upload_intent_size_is_valid(bytes.len() as u64) {
-        anyhow::bail!("upload intent exceeds {UPLOAD_SPOOL_MAX_BYTES} bytes");
-    }
-    let path = upload_spool_path(config, &normalized.key);
-    if publish_upload_job_create_only(&path, &bytes)? {
-        Ok(PersistUploadOutcome::Persisted(normalized))
-    } else {
-        let mut existing = existing_upload_job(config, &normalized.key)?
-            .context("upload intent winner disappeared")?;
-        existing.client_epoch = normalized.client_epoch;
-        existing.client_version = normalized.client_version.clone();
-        Ok(PersistUploadOutcome::Persisted(existing))
     }
 }
 
@@ -2126,6 +2060,8 @@ pub(crate) struct Daemon {
     pending_uploads: Arc<RwLock<HashSet<String>>>,
     /// Finished cc compiles handed off by wrappers, waiting to be stored.
     publish_queue: crate::daemon_publish::PublishQueue,
+    /// Uploads of what the publish worker stored, waiting for their intents.
+    upload_intake: Arc<crate::upload_intake::UploadIntake>,
     /// Keys with an in-flight download, each mapped to the per-key [`Notify`]
     /// that wakes waiters when the leader's [`DownloadingGuard`] drops.
     /// Claiming is an atomic insert-if-absent (see [`claim_download`]).
@@ -2252,8 +2188,7 @@ pub(crate) struct Daemon {
     /// and publication requests. Compiler scheduling has its own permits.
     #[cfg(any(unix, windows))]
     execution_workers: Arc<tokio::sync::Semaphore>,
-    /// Bound concurrent blocking threads waiting on `gc.lock` while persisting
-    /// upload intents handed off by wrappers during a GC sweep.
+    /// Bound the blocking threads writing upload intents at once.
     upload_persist_semaphore: Arc<tokio::sync::Semaphore>,
     /// Compiles a client handed over (Commit accepted) whose worker has not
     /// returned yet. Shutdown waits for them ([`COMPILE_DRAIN_BOUND`]), and
@@ -2889,6 +2824,9 @@ impl Daemon {
             upload_queue_closed: AtomicBool::new(false),
             pending_uploads: Arc::new(RwLock::new(HashSet::new())),
             publish_queue: crate::daemon_publish::PublishQueue::new(),
+            upload_intake: crate::upload_intake::UploadIntake::new(
+                crate::upload_intake::UPLOAD_INTAKE_CAPACITY,
+            ),
             downloading: Arc::new(RwLock::new(HashMap::new())),
             warming_tx,
             prefetched_keys: Arc::new(RwLock::new(HashSet::new())),
@@ -3589,6 +3527,10 @@ impl Daemon {
     /// Set the upload buffer sender (called during server setup).
     pub(crate) fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub(crate) fn upload_intake(&self) -> &Arc<crate::upload_intake::UploadIntake> {
+        &self.upload_intake
     }
 
     pub(crate) fn publish_queue(&self) -> &crate::daemon_publish::PublishQueue {
@@ -4824,11 +4766,9 @@ impl Daemon {
         if self.config.remote.is_none() {
             return Response::err("no remote configured");
         }
-        // Intent publication blocks on the cross-process GC lock (a
-        // concurrent sweep can hold it for seconds) plus store open and
-        // `std::fs` work — park it on the blocking pool behind a bounded
-        // semaphore so a burst of wrapper hand-offs during GC cannot saturate
-        // Tokio's blocking thread pool.
+        // Intent publication opens the store and flushes files: park it on
+        // the blocking pool behind a bounded semaphore so a burst of wrapper
+        // hand-offs cannot saturate Tokio's blocking thread pool.
         let _persist_permit = match self.upload_persist_semaphore.acquire().await {
             Ok(permit) => permit,
             Err(_) => return Response::err("upload persist semaphore closed"),
@@ -8688,6 +8628,10 @@ fn publish_drain_warning(unpublished: usize) -> Option<String> {
     })
 }
 
+/// How long shutdown waits for the uploads still in memory to become intents
+/// on disk.
+const UPLOAD_INTAKE_DRAIN: Duration = Duration::from_secs(5);
+
 /// Drain accepted publications until the worker finishes or stops making
 /// progress, then close the upload queue.
 ///
@@ -8710,6 +8654,14 @@ pub(crate) async fn drain_publications_then_close_uploads(
     .await;
     if let Some(warning) = publish_drain_warning(unpublished) {
         tracing::warn!("{warning}");
+    }
+    // What the worker stored is queued in memory until its intent is
+    // written; write the rest before uploads close.
+    let unqueued = daemon.upload_intake().drain(UPLOAD_INTAKE_DRAIN).await;
+    if unqueued > 0 {
+        tracing::warn!(
+            "{unqueued} uploads were not queued before shutdown; their next hits ask again"
+        );
     }
     // Graceful shutdown: drop the daemon's sender to close the unbounded buffer.
     // The caller then gives the entire enqueue + worker drain one shared 8 s
@@ -11027,23 +10979,11 @@ pub fn send_upload_job(
         client_epoch: build_epoch(),
         client_version: Some(VERSION.to_owned()),
     };
-    // Try non-blocking durable spooling before the fire-and-forget socket write.
-    // When `gc.lock` is free this matches synchronous publication; when a GC
-    // sweep currently holds `gc.lock`, do not stall the exiting compiler wrapper
-    // for tens of seconds — hand the upload directly to the daemon, whose
-    // `handle_upload` persists it asynchronously once the sweep drops `gc.lock`.
-    let (outbound_job, persisted_locally) = match try_persist_upload_job(config, &job)? {
-        PersistUploadOutcome::Persisted(durable_job) => (durable_job, true),
-        PersistUploadOutcome::GcBusy(normalized_job) => {
-            tracing::debug!(
-                crate_name,
-                key = key_prefix(key),
-                "gc.lock busy; handing upload intent directly to daemon without blocking wrapper"
-            );
-            (normalized_job, false)
-        }
-    };
-    let req = Request::Upload(outbound_job);
+    // The daemon writes the durable intent ([`Daemon::handle_upload`]): the
+    // write flushes the disk up to three times, seconds on a busy one, and
+    // a compile waits for none of it. Without a daemon the intent is all
+    // there is, and it is written here.
+    let req = Request::Upload(normalize_upload_job(config, &job)?);
 
     let key_short = key_prefix(key);
 
@@ -11057,24 +10997,17 @@ pub fn send_upload_job(
                 key = key_short,
                 "initial upload send failed, starting daemon: {first_err:#}",
             );
+            persist_upload_job(config, &job)?;
             // Daemon unreachable — try auto-starting it.
             // Swallow errors: never fail the build over daemon startup issues.
             match start_daemon_background() {
                 Ok(true) => {}
                 Ok(false) | Err(_) => {
-                    if persisted_locally {
-                        tracing::warn!(
-                            crate_name,
-                            key = key_short,
-                            "could not reach or start daemon; upload remains queued durably"
-                        );
-                    } else {
-                        tracing::debug!(
-                            crate_name,
-                            key = key_short,
-                            "gc.lock busy and daemon unreachable; skipping best-effort upload to avoid stalling build"
-                        );
-                    }
+                    tracing::warn!(
+                        crate_name,
+                        key = key_short,
+                        "could not reach or start daemon; upload remains queued durably"
+                    );
                     return Ok(());
                 }
             }

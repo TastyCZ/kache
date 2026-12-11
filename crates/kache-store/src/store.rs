@@ -2343,6 +2343,11 @@ pub const EVICTION_WRITE_PAUSE: Duration = Duration::from_millis(150);
 /// ranking again takes 11-73 s of a 12 GB index.
 pub const RANKING_FRESH_FOR: Duration = Duration::from_secs(300);
 
+/// How far past its cap a spool of upload intents may be found. Publishers
+/// count the spool and add to it without a lock between them, so those at work
+/// together can pass the cap by one each, and each has a temporary file there.
+const UPLOAD_SPOOL_OVERSHOOT: usize = 1024;
+
 /// How long an automatic size sweep walks its ranking, removing entries,
 /// before it stops and leaves the rest to the next automatic sweep (the
 /// wrapper's check comes every five minutes while builds run). Without it
@@ -2355,7 +2360,9 @@ pub const RANKING_FRESH_FOR: Duration = Duration::from_secs(300);
 /// (1-4 minutes on a busy machine, 2026-10-31), and a walk of 30 s removed
 /// 3-15 GB, about what builds added before the next one, so sweeps never
 /// reached the target and ran back to back. Nothing of a build's waits on
-/// `gc.lock`; removals pace their index writes either way.
+/// `gc.lock`; removals pace their index writes either way. (The daemon's
+/// upload intents did wait on it until 2026-12-11, and its whole queue of
+/// hand-offs with them: no build-side work may take that lock.)
 pub const SIZE_SWEEP_WALK_BUDGET: Duration = Duration::from_secs(180);
 
 /// Paces an eviction sweep's writes so build processes waiting on the index
@@ -2431,6 +2438,17 @@ const PRUNE_LOCK_GAP: Duration = Duration::from_millis(110);
 
 /// Default maximum wait for another process to publish a key it is building.
 pub const BUILD_LOCK_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long anybody waits for a holder that has finished compiling and is
+/// storing the key's entry ([`StoreLock::mark_storing`]), counted from its
+/// mark. A compile takes as long as it takes, so a peer waits for it up to
+/// [`BUILD_LOCK_TIMEOUT`]; a store takes milliseconds, and seconds behind a
+/// busy index (p95 6.7 s, p99 15 s over a day of a shared build machine). A
+/// store still going past this is stuck behind something else, and every peer
+/// compiles the unit itself rather than stand behind it: on 2026-12-11 the
+/// daemon's queue of hand-offs stopped for minutes behind one lock and 121
+/// compiles waited the whole ten minutes for entries in it.
+pub const STORING_PATIENCE: Duration = Duration::from_secs(10);
 const BUILD_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// How long a waiter sleeps before its next `try_lock`: 1 ms, doubling up to
@@ -2481,6 +2499,17 @@ fn storing_mark_path(lock_path: &Path) -> PathBuf {
     lock_path.with_extension("storing")
 }
 
+/// How long the holder of the lock at `lock_path` has been storing the key's
+/// entry, by its mark's age; `None` without a mark. Meaningful only while the
+/// lock is held: the next holder removes a mark a dead one left.
+fn storing_for(lock_path: &Path) -> Option<Duration> {
+    let marked = fs::metadata(storing_mark_path(lock_path))
+        .and_then(|meta| meta.modified())
+        .ok()?;
+    // A mark from the future (the clock moved) counts as fresh.
+    Some(marked.elapsed().unwrap_or_default())
+}
+
 /// The note beside a lock file ([`StoreLock::mark_note`]): a file of its own
 /// for the same reason as the storing mark.
 fn note_path(lock_path: &Path) -> PathBuf {
@@ -2498,9 +2527,13 @@ fn note_path(lock_path: &Path) -> PathBuf {
 /// exited, or a lock nobody holds (taken here and dropped at once, which
 /// also removes the stale mark) answers `false`, and a mark that outlives
 /// its holder otherwise (a reused process id) costs at most one bounded
-/// wait. A key with no mark answers `false` without creating a lock file.
+/// wait. A key with no mark answers `false` without creating a lock file,
+/// and so does one whose holder has been storing for [`STORING_PATIENCE`].
 pub fn key_store_in_flight(store_dir: &Path, cache_key: &str) -> bool {
     let path = entry_path_in_store_dir(store_dir, cache_key).with_extension("lock");
+    if storing_for(&path).is_some_and(|age| age >= STORING_PATIENCE) {
+        return false;
+    }
     let Ok(content) = fs::read_to_string(storing_mark_path(&path)) else {
         return false;
     };
@@ -2559,10 +2592,10 @@ fn process_is_alive(_pid: u32) -> bool {
 /// Where the daemon notes the rustc units whose entries it is storing.
 const UNITS_IN_FLIGHT_DIR: &str = "units-in-flight";
 
-/// How old a unit's in-flight note may be and still count: a hand-off is
-/// committed or failed within its batch's patience (seconds), so an older
-/// note is one a daemon that died left behind.
-const UNIT_IN_FLIGHT_FRESH: Duration = Duration::from_secs(600);
+/// How old a unit's in-flight note may be and still count. An older note is
+/// one a daemon that died left behind, or one of a hand-off that is stuck,
+/// and nobody waits for either ([`STORING_PATIENCE`]).
+const UNIT_IN_FLIGHT_FRESH: Duration = STORING_PATIENCE;
 
 /// A note that a rustc unit's entry is being stored under `cache_key`
 /// ([`unit_in_flight_in`]). Dropping it removes the note.
@@ -2862,7 +2895,9 @@ impl StoreLock {
                 drop(lock);
                 return Ok(true);
             }
-            if start.elapsed() >= timeout {
+            if start.elapsed() >= timeout
+                || storing_for(path).is_some_and(|age| age >= STORING_PATIENCE)
+            {
                 return Ok(false);
             }
             std::thread::sleep(
@@ -5499,12 +5534,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         StoreLock::try_acquire(&self.config.store_dir().join("durability.lock"))
     }
 
-    /// Block until the cross-process GC lock is held.
-    ///
-    /// Durable upload-intent publication uses the same lock as every
-    /// production GC driver: either GC finishes first and publication
-    /// revalidates that the payload survived, or the intent becomes durable
-    /// before GC snapshots its protected keys.
+    /// Block until the cross-process GC lock is held: for a sweep a person
+    /// asked for. Nothing a build does may wait here, as a sweep holds the
+    /// lock for minutes.
     pub fn acquire_gc_lock(&self) -> Result<GcLock> {
         self.refuse_write("acquire a GC lock")?;
         StoreLock::acquire(&self.config.store_dir().join("gc.lock"))
@@ -9375,6 +9407,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         Ok(keys)
     }
 
+    /// Whether the unscoped spool holds an intent for `key` right now.
+    fn upload_intent_exists(&self, key: &str) -> bool {
+        self.config
+            .upload_spool_dir()
+            .join(format!("{key}.json"))
+            .exists()
+    }
+
     /// The unscoped spool and every scoped `upload-queue-*` directory beside
     /// it. A missing cache directory has only the unscoped one, which is then
     /// missing too; any other read error fails closed.
@@ -9417,7 +9457,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         };
         Self::durable_upload_keys_from_names(
             entries.map(|entry| entry.map(|entry| entry.file_name())),
-            self.config.upload_spool_max_jobs,
+            self.config
+                .upload_spool_max_jobs
+                .saturating_add(UPLOAD_SPOOL_OVERSHOOT),
         )
         .with_context(|| format!("reading {}", dir.display()))
     }
@@ -9574,7 +9616,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                     }
                 }
             }
-            if durable_upload_keys.contains(key) {
+            // An intent published since the sweep read the spool counts too.
+            // One published between this look and the removal finds its entry
+            // gone, and the upload gives up on it.
+            if durable_upload_keys.contains(key) || self.upload_intent_exists(key) {
                 stats.entries_pinned += 1;
                 tracing::debug!(
                     key = key.as_str(),

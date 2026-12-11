@@ -16324,15 +16324,17 @@ fn first_upload_intent_requires_a_committed_local_payload() {
     assert!(!upload_spool_path(&config, &key).exists());
 }
 
+/// Publishing an intent never waits for a sweep, and a sweep keeps the entry
+/// of an intent published before it or while it runs.
 #[test]
-fn first_upload_intent_publication_serializes_with_gc_in_both_orders() {
+fn an_upload_intent_neither_waits_for_a_sweep_nor_loses_its_entry_to_one() {
     let dir = tempfile::tempdir().unwrap();
     let config = test_config(dir.path());
     let key = test_cache_key("upload-gc-ordering");
     seed_store_entry(&config, &key, "serde", dir.path());
     let store = Store::open(&config).unwrap();
     store.set_last_accessed_for_test(&key, "-48 hours");
-    let held_gc = store.acquire_gc_lock().unwrap();
+    let _sweep = store.acquire_gc_lock().unwrap();
     let job = UploadJob {
         key: key.clone(),
         entry_dir: "/ignored".into(),
@@ -16340,71 +16342,18 @@ fn first_upload_intent_publication_serializes_with_gc_in_both_orders() {
         client_epoch: 0,
         client_version: None,
     };
-    let path = upload_spool_path(&config, &key);
     let publisher_config = config.clone();
-    let (started_tx, started_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
-    let publisher = std::thread::spawn(move || {
-        started_tx.send(()).unwrap();
-        done_tx
-            .send(persist_upload_job(&publisher_config, &job))
-            .unwrap();
-    });
-
-    started_rx
-        .recv_timeout(Duration::from_secs(1))
-        .expect("publisher started");
-    match done_rx.recv_timeout(Duration::from_millis(100)) {
-        Err(mpsc::RecvTimeoutError::Timeout) => {}
-        other => panic!("publisher must wait behind GC, got {other:?}"),
-    }
-    assert!(
-        !path.exists(),
-        "GC-first ordering must not publish outside gc.lock"
-    );
-
-    drop(held_gc);
+    std::thread::spawn(move || done_tx.send(persist_upload_job(&publisher_config, &job)));
     done_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("publisher unblocked")
-        .expect("publication succeeds after GC");
-    publisher.join().unwrap();
-    assert!(path.is_file());
+        .expect("the publisher waited for the sweep")
+        .expect("publication succeeds beside a sweep");
+    assert!(upload_spool_path(&config, &key).is_file());
 
-    // Reverse order: once publication wins, a later GC snapshots the
-    // intent and pins its deliberately stale payload.
-    let _gc_after_publication = store.acquire_gc_lock().unwrap();
     let stats = store.evict_older_than(24).unwrap();
     assert_eq!(stats.entries_pinned, 1);
     assert!(store.contains(&key));
-}
-
-#[test]
-fn try_persist_upload_job_returns_gc_busy_without_blocking() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = test_config(dir.path());
-    let key = test_cache_key("upload-gc-nonblocking");
-    seed_store_entry(&config, &key, "serde", dir.path());
-    let store = Store::open(&config).unwrap();
-    let held_gc = store.acquire_gc_lock().unwrap();
-    let job = UploadJob {
-        key: key.clone(),
-        entry_dir: "/ignored".into(),
-        crate_name: "serde".into(),
-        client_epoch: 0,
-        client_version: None,
-    };
-    let started = std::time::Instant::now();
-    let outcome = try_persist_upload_job(&config, &job).unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "wrapper must not block behind gc.lock"
-    );
-    assert!(matches!(outcome, PersistUploadOutcome::GcBusy(_)));
-    drop(held_gc);
-    let outcome = try_persist_upload_job(&config, &job).unwrap();
-    assert!(matches!(outcome, PersistUploadOutcome::Persisted(_)));
-    assert!(upload_spool_path(&config, &key).is_file());
 }
 
 #[tokio::test]
@@ -16680,7 +16629,8 @@ async fn test_send_upload_job_client_roundtrip() {
     // without the start-daemon/retry fallback. The server has an upload queue
     // so handle_upload enqueues cleanly.
     let dir = tempfile::tempdir().unwrap();
-    let config = test_config(dir.path());
+    let mut config = test_config(dir.path());
+    config.remote = Some(crate::config::RemoteConfig::test_s3("bucket", "artifacts"));
     let key = "a".repeat(64);
     seed_store_entry(&config, &key, "serde", dir.path());
     let socket_path = config.socket_path();
@@ -16702,21 +16652,22 @@ async fn test_send_upload_job_client_roundtrip() {
     .await
     .unwrap();
     assert!(result.is_ok(), "upload job should send to a live daemon");
-    assert_eq!(
-        load_upload_jobs(&config).unwrap().len(),
-        1,
-        "the client must durably publish the upload before sending"
-    );
-    tokio::time::timeout(Duration::from_secs(1), server)
+    tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .expect("the upload request must reach the live daemon")
         .unwrap();
+    assert_eq!(
+        load_upload_jobs(&config).unwrap().len(),
+        1,
+        "the daemon durably publishes the upload"
+    );
 }
 
 #[tokio::test]
 async fn test_send_upload_job_client_roundtrip_for_cc_object() {
     let dir = tempfile::tempdir().unwrap();
-    let config = test_config(dir.path());
+    let mut config = test_config(dir.path());
+    config.remote = Some(crate::config::RemoteConfig::test_s3("bucket", "artifacts"));
     let key = test_cache_key("cc-object-upload");
     seed_cc_store_entry(&config, &key, "foo.c", dir.path());
     let socket_path = config.socket_path();
@@ -16741,13 +16692,13 @@ async fn test_send_upload_job_client_roundtrip_for_cc_object() {
         result.is_ok(),
         "a C object upload job should send to a live daemon: {result:?}"
     );
-    let jobs = load_upload_jobs(&config).unwrap();
-    assert_eq!(jobs.len(), 1);
-    assert_eq!(jobs[0].crate_name, "foo.c");
-    tokio::time::timeout(Duration::from_secs(1), server)
+    tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .expect("the cc upload request must reach the live daemon")
         .unwrap();
+    let jobs = load_upload_jobs(&config).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].crate_name, "foo.c");
 }
 
 #[tokio::test]
